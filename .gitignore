@@ -1,0 +1,32 @@
+# Secrets and local config
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.log
+credentials*
+secrets*
+# Private records and database exports
+*.sql.gz
+*.dump
+*.sqlite
+*.sqlite3
+*.db
+*.csv
+*.xlsx
+*.pdf
+private/
+data/
+exports/
+# Local tooling and build products
+node_modules/
+.venv/
+__pycache__/
+.dist/
+dist/
+build/
+coverage/
+.DS_Store
