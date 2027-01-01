@@ -6,21 +6,26 @@ on:
       - '.github/workflows/scout-foursquare.yml'
 permissions:
   contents: read
-  id-token: write
 jobs:
   query:
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: Install open-source query engine
-        run: python -m pip install --disable-pip-version-check duckdb==1.4.3
+        run: python -m pip install --disable-pip-version-check duckdb==1.4.3 cryptography==46.0.3
       - name: Query Reno and deliver private directory results
         env:
           FSQ_PLACES_TOKEN: ${{ secrets.FSQ_PLACES_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           python - <<'PY'
           import os, sys, duckdb, json, base64, datetime, urllib.request, urllib.parse, urllib.error
+          from cryptography.hazmat.primitives import hashes, serialization
+          from cryptography.hazmat.primitives.asymmetric import padding
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
           token = os.environ.get('FSQ_PLACES_TOKEN', '')
           if not token:
               print('BLOCKED: encrypted Foursquare token missing'); sys.exit(1)
@@ -71,20 +76,30 @@ jobs:
               if os.environ.get('GITHUB_REF')!='refs/heads/main':
                   print('Validation branch only: directory contents not transmitted')
                   sys.exit(0)
-              stage='GitHub OIDC authentication'
-              url=os.environ['ACTIONS_ID_TOKEN_REQUEST_URL']
-              sep='&' if '?' in url else '?'
-              req=urllib.request.Request(url+sep+'audience='+urllib.parse.quote('tap2home-scout-foursquare'),headers={'Authorization':'Bearer '+os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
-              with urllib.request.urlopen(req,timeout=20) as response:
-                  identity=json.load(response)['value']
-              stage='private directory delivery'
-              data=json.dumps({'scope':'Reno, NV','total':len(rows),'rows':rows},ensure_ascii=False).encode()
-              req=urllib.request.Request('https://scout-foursquare-directory.tap2home-ai-pilot.workers.dev/ingest',data=data,headers={'Authorization':'Bearer '+identity,'Content-Type':'application/json'},method='POST')
+              stage='encrypt directory data'
+              key=serialization.load_der_public_key(base64.b64decode('MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxmKfG3d6hofccvYmlyHgX9DLQlEaIhHVF5Ae6RBS1U2t3dsqxm8nYX6ic4DcUs+XQIC53q/j/lMhcy7fE12OzE4djBs5ki53GQN15ubg0xMnOvG0ke6gVvs8OILw08Q5IAS+rKB8kJfJXBzUHxVrl72JA1KnRTVCqozc/vvfeSvOR5qyz0IkFHdyxVKE3HG8Xd6ngd3M8IO5KnLNAXp94leNBC+lwHwt5qPWMLLzx2BLZRNuv0Y8orAsjTTFNLzpAHrmteM+vyMT5HBio4CRWGw8FVth/re95Inr8RJECkNXJC+y+dCE908wkAreFoSHd7eIBegwTtrDCs3wTCv3BQIDAQAB'))
+              aes_key=AESGCM.generate_key(bit_length=256)
+              nonce=os.urandom(12)
+              data=json.dumps({'scope':'Reno, NV','source':'Foursquare OS Places','total':len(rows),'rows':rows,'run':os.environ['GITHUB_RUN_ID'],'fetched':int(datetime.datetime.now(datetime.timezone.utc).timestamp()*1000)},ensure_ascii=False).encode()
+              wrap=key.encrypt(aes_key,padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+              b64=lambda b:base64.b64encode(b).decode()
+              envelope=json.dumps({'version':1,'wrappedKey':b64(wrap),'iv':b64(nonce),'ciphertext':b64(AESGCM(aes_key).encrypt(nonce,data,None))},separators=(',',':')).encode()
+              if len(envelope)>300000:
+                  print('BLOCKED: encrypted result exceeds delivery cap'); sys.exit(1)
+              stage='publish encrypted directory file'
+              branch='scout-foursquare-encrypted-data'
+              url='https://api.github.com/repos/Tap2home/Tap2Home_Operations/contents/scout-directory/reno.enc.json'
+              headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Accept':'application/vnd.github+json','Content-Type':'application/json','User-Agent':'Tap2Home-Scout'}
+              payload={'message':'Refresh encrypted Scout directory snapshot','branch':branch,'content':b64(envelope)}
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url+'?ref='+branch,headers=headers),timeout=20) as response:
+                      payload['sha']=json.load(response)['sha']
+              except urllib.error.HTTPError as exc:
+                  if exc.code!=404: raise
+              req=urllib.request.Request(url,data=json.dumps(payload).encode(),headers=headers,method='PUT')
               with urllib.request.urlopen(req,timeout=30) as response:
-                  outcome=json.load(response)
-              if not outcome.get('stored') and not outcome.get('duplicate'):
-                  print('BLOCKED: receiver did not record dataset'); sys.exit(1)
-              print(f'RENO_PRIVATE_DELIVERY_COMPLETE directory_matches={len(rows)}')
+                  if response.status not in (200,201): raise RuntimeError('unexpected response')
+              print(f'RENO_ENCRYPTED_DELIVERY_COMPLETE directory_matches={len(rows)}')
               print('Source: Foursquare OS Places / Apache-2.0, filtered public directory records, not qualified prospects.')
           except Exception as exc:
               status=str(exc.code) if isinstance(exc,urllib.error.HTTPError) else type(exc).__name__
