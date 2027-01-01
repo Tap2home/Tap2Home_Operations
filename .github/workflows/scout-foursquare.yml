@@ -1,0 +1,67 @@
+name: Scout Foursquare query validation
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/scout-foursquare.yml'
+permissions:
+  contents: read
+jobs:
+  query:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Install open-source query engine
+        run: python -m pip install --disable-pip-version-check duckdb==1.4.3
+      - name: Query Foursquare OS Places in Reno
+        env:
+          FSQ_PLACES_TOKEN: ${{ secrets.FSQ_PLACES_TOKEN }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os, sys, duckdb
+          token = os.environ.get('FSQ_PLACES_TOKEN', '')
+          if not token:
+              print('BLOCKED: encrypted Foursquare token missing'); sys.exit(1)
+          stage = 'extension load'
+          try:
+              c = duckdb.connect()
+              c.execute("SET threads=4")
+              c.execute("SET memory_limit='8GB'")
+              c.execute('INSTALL httpfs; LOAD httpfs; INSTALL iceberg; LOAD iceberg;')
+              stage = 'catalog authentication'
+              c.execute("CREATE SECRET iceberg_secret (TYPE ICEBERG, TOKEN '" + token.replace("'", "''") + "')")
+              c.execute("ATTACH 'places' AS places (TYPE iceberg, SECRET iceberg_secret, ENDPOINT 'https://catalog.h3-hub.foursquare.com/iceberg')")
+              stage = 'schema validation'
+              cols = {row[0] for row in c.execute('DESCRIBE places.datasets.places_os').fetchall()}
+              must = {'name','latitude','longitude','country','website','email','fsq_category_labels','date_closed'}
+              if not must.issubset(cols):
+                  print('BLOCKED: dataset fields unavailable: ' + ','.join(sorted(must-cols))); sys.exit(2)
+              stage = '30-mile radius query'
+              # Approximately 30-mile bounding rectangle, then exact great-circle distance.
+              sql = """
+              WITH nearby AS (
+                SELECT name, website, email, fsq_category_labels,
+                3958.7613 * acos(least(1.0, greatest(-1.0,
+                  sin(radians(39.5296))*sin(radians(latitude))+
+                  cos(radians(39.5296))*cos(radians(latitude))*cos(radians(longitude+119.8138))
+                ))) AS miles
+                FROM places.datasets.places_os
+                WHERE country='US' AND latitude BETWEEN 39.09 AND 39.97
+                  AND longitude BETWEEN -120.40 AND -119.22 AND date_closed IS NULL
+              )
+              SELECT count(*) AS directory_matches,
+                count(*) FILTER (WHERE website IS NOT NULL AND trim(website) <> '') AS with_website,
+                count(*) FILTER (WHERE email IS NOT NULL AND trim(email) <> '') AS with_email
+              FROM nearby
+              WHERE miles <= 30 AND regexp_matches(lower(CAST(fsq_category_labels AS VARCHAR)), 'pet supplies|pet store|pet shop|animal shelter|pet adoption|animal rescue|pet service')
+              """
+              result = c.execute(sql).fetchone()
+              print(f'RENO_QUERY_COMPLETE directory_matches={result[0]} with_website={result[1]} with_email={result[2]}')
+              print('Source: Foursquare OS Places (Apache-2.0); directory counts are not qualified leads.')
+          except Exception as exc:
+              message = str(exc).lower()
+              status = 'authentication/authorization' if any(x in message for x in ['401','403','unauthorized','forbidden']) else 'network/timeout' if any(x in message for x in ['timeout','connection','network','http']) else type(exc).__name__
+              print(f'BLOCKED stage={stage} category={status}')
+              sys.exit(1)
+          PY
