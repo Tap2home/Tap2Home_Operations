@@ -57,7 +57,7 @@ jobs:
                 FROM places.datasets.places_os
                 WHERE country='US' AND latitude BETWEEN 39.09 AND 39.97
                   AND longitude BETWEEN -120.41 AND -119.21 AND date_closed IS NULL
-                  AND regexp_matches(lower(CAST(fsq_category_labels AS VARCHAR)), 'pet supplies|pet store|pet shop')
+                  AND regexp_matches(lower(CAST(fsq_category_labels AS VARCHAR)), '(^|[^a-z])pet (supplies|store|shop)([^a-z]|$)')
               )
               SELECT fsq_place_id AS id, name, locality AS city, region AS state, address, website, email, latitude, longitude
               FROM nearby WHERE miles <= 30
@@ -80,7 +80,7 @@ jobs:
               key=serialization.load_der_public_key(base64.b64decode('MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxmKfG3d6hofccvYmlyHgX9DLQlEaIhHVF5Ae6RBS1U2t3dsqxm8nYX6ic4DcUs+XQIC53q/j/lMhcy7fE12OzE4djBs5ki53GQN15ubg0xMnOvG0ke6gVvs8OILw08Q5IAS+rKB8kJfJXBzUHxVrl72JA1KnRTVCqozc/vvfeSvOR5qyz0IkFHdyxVKE3HG8Xd6ngd3M8IO5KnLNAXp94leNBC+lwHwt5qPWMLLzx2BLZRNuv0Y8orAsjTTFNLzpAHrmteM+vyMT5HBio4CRWGw8FVth/re95Inr8RJECkNXJC+y+dCE908wkAreFoSHd7eIBegwTtrDCs3wTCv3BQIDAQAB'))
               aes_key=AESGCM.generate_key(bit_length=256)
               nonce=os.urandom(12)
-              data=json.dumps({'scope':'Reno, NV','source':'Foursquare OS Places','total':len(rows),'rows':rows,'run':os.environ['GITHUB_RUN_ID'],'fetched':int(datetime.datetime.now(datetime.timezone.utc).timestamp()*1000)},ensure_ascii=False).encode()
+              data=json.dumps({'scope':'Reno, NV','source':'Foursquare OS Places','queryPolicy':'pet_category_boundary_v1','total':len(rows),'rows':rows,'run':os.environ['GITHUB_RUN_ID'],'fetched':int(datetime.datetime.now(datetime.timezone.utc).timestamp()*1000)},ensure_ascii=False).encode()
               wrap=key.encrypt(aes_key,padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
               b64=lambda b:base64.b64encode(b).decode()
               envelope=json.dumps({'version':1,'wrappedKey':b64(wrap),'iv':b64(nonce),'ciphertext':b64(AESGCM(aes_key).encrypt(nonce,data,None))},separators=(',',':')).encode()
