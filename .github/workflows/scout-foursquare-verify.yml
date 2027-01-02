@@ -1,0 +1,324 @@
+name: Scout Reno website qualification
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/scout-foursquare-verify.yml'
+permissions:
+  contents: read
+jobs:
+  query:
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - name: Install open-source query engine
+        run: python -m pip install --disable-pip-version-check duckdb==1.4.3 cryptography==46.0.3
+      - name: Query Reno, verify public websites, deliver encrypted evidence
+        env:
+          FSQ_PLACES_TOKEN: ${{ secrets.FSQ_PLACES_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os, sys, duckdb, json, base64, datetime, urllib.request, urllib.parse, urllib.error
+          from cryptography.hazmat.primitives import hashes, serialization
+          from cryptography.hazmat.primitives.asymmetric import padding
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          # Bounded, public website verifier. Does not use a paid web-search API.
+          import re, ssl, socket, ipaddress, http.client, html, threading, time
+          from html.parser import HTMLParser
+          from urllib.parse import urlsplit, urlunsplit, urljoin, unquote
+          from concurrent.futures import ThreadPoolExecutor
+          UA='Tap2HomeScout/1.0 (public business research)'
+          POLICY='github_public_site_v1'
+          SOCIAL=re.compile(r'(^|\.)(localhost|local|internal|test|invalid|onion|example|home|lan|arpa|facebook\.com|instagram\.com|yelp\.com|google\.com|nextdoor\.com|mapcarta\.com|bing\.com|petfinder\.com|adoptapet\.com|linktr\.ee)$',re.I)
+          EMAIL=re.compile(r"[a-z0-9.!#$%&'*+/=?^_{}|~-]{1,64}@[a-z0-9.-]{1,190}\.[a-z]{2,24}",re.I)
+          EMAIL_BAD=re.compile(r'example\.(com|org)|wixpress|sentry|wordpress|domain\.com|noreply|no-reply|privacy@|abuse@|support@wix',re.I)
+          CHAIN=re.compile(r'petco|petsmart|petsupermarket|petsuppliesplus|petsense|tractorsupply|walmart|target|chewy|petland|woofgang')
+          SPECIALTY=re.compile(r'coral|aquatic|aquarium|tropicalfish|reptile|exotic|aviary|birdstore')
+          AUDIENCE=re.compile(r'\b(dogs?|cats?|canine|feline|pupp(?:y|ies)|kittens?)\b',re.I)
+          RETAIL=re.compile(r'\b(pet supplies|pet food|dog food|cat food|pet boutique|pet shop|pet store|retail (?:shop|store)|in.store|collars|leashes|shop our|pet accessories|pet products|dog treats|cat treats|dog toys|cat toys|pet nutrition)\b',re.I)
+          INDEPENDENT=re.compile(r'\b(family.owned|locally.owned|independently.owned|independent pet|locally operated|local family|small business|family.run|owner.operated|locally and family.owned|woman.owned|women.owned)\b',re.I)
+          def norm(s): return re.sub(r'[^a-z0-9]','',str(s or '').lower())
+          def domain(u):
+              h=urlsplit(u).hostname or ''
+              return h.lower().removeprefix('www.')
+          def public_url(value):
+              try:
+                  if not isinstance(value,str) or len(value)>400:return None
+                  value=value.strip()
+                  if value.startswith('http:'):value='https:'+value[5:]
+                  elif not value.startswith('https:'):value='https://'+value
+                  u=urlsplit(value);h=(u.hostname or '').lower()
+                  if u.scheme!='https' or u.username or u.password or u.port is not None or u.query or u.fragment or not re.fullmatch(r'([a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,24}',h) or SOCIAL.search(h):return None
+                  return urlunsplit(('https',h,u.path or '/','',''))
+              except (ValueError,TypeError):return None
+          class PublicHTTPS(http.client.HTTPSConnection):
+              def connect(self):
+                  # Resolve and pin a public address; never connect to a private/reserved endpoint.
+                  infos=socket.getaddrinfo(self.host,443,type=socket.SOCK_STREAM)
+                  ips=[]
+                  for info in infos:
+                      ip=ipaddress.ip_address(info[4][0])
+                      if not ip.is_global or ip.is_multicast or ip.is_reserved or ip.is_unspecified or ip.is_loopback or ip.is_link_local or getattr(ip,'ipv4_mapped',None):
+                          raise ValueError('Non-public DNS address')
+                      if ip.version==4 and str(ip) not in ips:ips.append(str(ip))
+                  if not ips:raise ValueError('No public IPv4 address')
+                  last=None
+                  for ip in ips[:2]:
+                      try:
+                          sock=socket.create_connection((ip,443),timeout=self.timeout)
+                          self.sock=self._context.wrap_socket(sock,server_hostname=self.host)
+                          return
+                      except (OSError,ssl.SSLError) as ex:last=ex
+                  raise last or OSError('Connection unavailable')
+          def fetch_page(url,kind,allowed=None):
+              original=domain(url);current=url;cap=64000 if kind=='robots' else 512000
+              for hop in range(4):
+                  if allowed is not None and not allowed(current):raise ValueError('Official site disallows research')
+                  u=urlsplit(current);conn=PublicHTTPS(u.hostname,443,timeout=5,context=ssl.create_default_context())
+                  try:
+                      conn.request('GET',u.path or '/',headers={'User-Agent':UA,'Accept':'text/plain' if kind=='robots' else 'text/html,application/xhtml+xml','Accept-Encoding':'identity','Connection':'close'})
+                      r=conn.getresponse();status=r.status
+                      if status in (301,302,303,307,308):
+                          location=r.getheader('Location') or ''
+                          dest=public_url(urljoin(current,location))
+                          if not dest or domain(dest)!=original:raise ValueError('Website verification rejected: external redirect')
+                          current=dest
+                          continue
+                      if kind=='robots' and status in (404,410):return '',current
+                      if status!=200:raise ValueError('Website returned HTTP '+str(status))
+                      ct=(r.getheader('Content-Type') or '').lower()
+                      if kind=='robots' and 'text/plain' not in ct:raise ValueError('Robots policy unavailable or invalid content type')
+                      if kind=='html' and not ('text/html' in ct or 'application/xhtml+xml' in ct):raise ValueError('Website returned unexpected content type')
+                      if (r.getheader('Content-Encoding') or 'identity').lower()!='identity':raise ValueError('Website returned unsupported content encoding')
+                      data=r.read(cap+1)
+                      if len(data)>cap:raise ValueError('Website verification rejected: source size limit')
+                      return data.decode('utf-8',errors='replace'),current
+                  finally:conn.close()
+              raise ValueError('Website verification rejected: redirect limit')
+          def robots_allowed(text,path):
+              if not text.strip():return True
+              groups=[];agents=[];rules=[];saw=False
+              for raw in text.splitlines():
+                  line=raw.split('#',1)[0].strip()
+                  if ':' not in line:continue
+                  k,v=[s.strip() for s in line.split(':',1)];k=k.lower()
+                  if k=='user-agent':
+                      saw=True
+                      if rules:
+                          groups.append((agents,rules));agents=[];rules=[]
+                      agents.append(v.lower())
+                  elif k in ('allow','disallow') and agents:
+                      if v:rules.append((k,v))
+              if agents:groups.append((agents,rules))
+              if not saw:return False
+              specific=[rules for agents,rules in groups if any(a and a!='*' and 'tap2homescout'.startswith(a) for a in agents)]
+              selected=specific or [rules for agents,rules in groups if '*' in agents]
+              matches=[]
+              for rules in selected:
+                  for action,value in rules:
+                      anchored=value.endswith('$');pat=value[:-1] if anchored else value
+                      pattern='^'+re.escape(pat).replace(r'\*','.*')+('$' if anchored else '')
+                      if re.search(pattern,path):matches.append((len(pat.replace('*','')),action=='allow'))
+              return max(matches,default=(0,True))[1]
+          class PageParser(HTMLParser):
+              def __init__(self):
+                  super().__init__(convert_charrefs=True);self.skip=[];self.content=[];self.links=[];self.emails=[]
+              def handle_starttag(self,tag,attrs):
+                  if tag in ('script','style','noscript','template','svg'):self.skip.append(tag);return
+                  if self.skip:return
+                  if tag=='a':
+                      href=dict(attrs).get('href','')
+                      if href.lower().startswith('mailto:'):self.emails.append(unquote(href[7:].split('?')[0]))
+                      else:self.links.append(href)
+              def handle_endtag(self,tag):
+                  if self.skip and tag==self.skip[-1]:self.skip.pop()
+              def handle_data(self,d):
+                  if not self.skip:self.content.append(d)
+          def parse_page(text,url):
+              p=PageParser();p.feed(text)
+              words=re.sub(r'\s+',' ',' '.join(p.content)).strip()
+              em=[]
+              for x in EMAIL.findall(words)+p.emails:
+                  x=x.lower().strip()
+                  if EMAIL.fullmatch(x) and not EMAIL_BAD.search(x) and x not in em:em.append(x)
+              links=[]
+              for href in p.links:
+                  v=public_url(urljoin(url,href))
+                  if v and domain(v)==domain(url) and v not in links and re.search(r'contact|about|location|visit|our.story|store|shop',urlsplit(v).path,re.I):links.append(v)
+              links.sort(key=lambda v:(not bool(re.search(r'contact|about|our.story|location',v,re.I)),v))
+              return {'url':url,'words':words,'emails':em[:20],'links':links[:30]}
+          def proof(pages,pattern):
+              for p in pages:
+                  m=pattern.search(p['words'])
+                  if m:
+                      return {'page':p['url'],'snippet':p['words'][max(0,m.start()-60):m.end()+100][:260]}
+              return None
+          def evidence(row,pages):
+              allwords=' '.join(p['words'] for p in pages);combined=norm(allwords);key=norm(row['name'])
+              tokens=[t for t in re.findall(r'[a-z0-9]{3,}',row['name'].lower()) if t not in ('the','inc','llc','and','pet','animal','shop','rescue','shelter','humane','society','center')]
+              identity=(key in combined or (bool(tokens) and all(t in allwords.lower() for t in tokens))) and norm(row['city']) in combined
+              audience=proof(pages,AUDIENCE);retail=proof(pages,RETAIL);independent=proof(pages,INDEPENDENT)
+              contacts=[(e,p['url']) for p in pages for e in p['emails']]
+              preferred=next((x for x in contacts if x[0]==row['email'].lower()),None)
+              direct=preferred or next((x for x in contacts if re.match(r'^(info|contact|hello|office|shop|store|admin|frontdesk|general|pets|help|questions)[.@_-]',x[0])),None) or (contacts[0] if contacts else None)
+              missing=[name for name,value in [('Business identity/location match',identity),('Dog/cat audience',audience),('Retail merchandise',retail),('Independent ownership',independent),('Published business email',direct)] if not value]
+              result={'status':'qualified' if not missing else 'excluded','reason':'; '.join(missing) if missing else 'All qualification criteria verified','identity':bool(identity),'audience':bool(audience),'retailOrAdoptionPath':bool(retail),'independence':bool(independent),'email':direct[0] if direct else None,'emailSource':direct[1] if direct else None,'sourcePages':[p['url'] for p in pages]}
+              if not missing:result['proof']={'audience':audience,'retail':retail,'independence':independent}
+              return result
+          def verify_one(row,website):
+              result={'id':row['id'],'website':website,'websiteAttempted':True}
+              pages=[];seen=set()
+              try:
+                  policies={}
+                  def allowed(u):
+                      host=urlsplit(u).hostname
+                      if host not in policies:
+                          policies[host],_=fetch_page('https://'+host+'/robots.txt','robots')
+                      return robots_allowed(policies[host],urlsplit(u).path or '/')
+                  def get(u):
+                      if u in seen or len(pages)>=4:return
+                      seen.add(u)
+                      raw,actual=fetch_page(u,'html',allowed)
+                      pages.append(parse_page(raw,actual))
+                  get(website)
+                  if not pages:return {**result,'status':'excluded','reason':'Official site disallows research'}
+                  # Contact/about/location pages are preferred, then the main page.
+                  root='https://'+urlsplit(website).hostname+'/'
+                  targets=list(dict.fromkeys([u for p in pages for u in p['links']]+[root]))
+                  for u in targets:
+                      if len(pages)>=4 or len(seen)>=5:break
+                      try:get(u)
+                      except (ValueError,OSError,http.client.HTTPException):pass
+                  return {**result,**evidence(row,pages)}
+              except (socket.timeout,TimeoutError):reason='Website request timed out'
+              except ssl.SSLError:reason='Website TLS verification failed'
+              except ValueError as e:
+                  msg=str(e);reason=msg if re.fullmatch(r'Website returned HTTP [1-5]\d\d|Website verification rejected: (?:external redirect|redirect limit|source size limit)|Robots policy unavailable or invalid content type|Website returned (?:unexpected content type|unsupported content encoding)|Non-public DNS address|No public IPv4 address',msg) else 'Official site disallows research' if msg=='Official site disallows research' else 'Official website verification rejected'
+              except (OSError,http.client.HTTPException):reason='Official website connection unavailable'
+              except Exception:reason='Official website verification failed'
+              return {**result,'status':'excluded','reason':reason}
+          def verify_rows(rows):
+              entries=[];tasks=[];seen=set();locks={};lockguard=threading.Lock()
+              for row in rows:
+                  base={'id':row['id'],'websiteAttempted':False};key=norm(row['name'])
+                  loc=(key,norm(row['city']),norm(row['state']),norm(row['address']))
+                  website=public_url(row['website'])
+                  if not row['id'] or not key or not row['city'] or not row['state']:reason='Business identity or locality missing'
+                  elif loc in seen:reason='Duplicate directory listing for same location'
+                  elif CHAIN.search(key):reason='Chain retailer exclusion name match'
+                  elif SPECIALTY.search(key):reason='Specialty category exclusion name match'
+                  elif not website:reason='No usable official business website in directory'
+                  else:reason=None
+                  seen.add(loc)
+                  if reason:entries.append({**base,'status':'excluded','reason':reason})
+                  else:tasks.append((row,website));entries.append(None)
+              def work(task):
+                  row,website=task
+                  with lockguard:lock=locks.setdefault(domain(website),threading.Lock())
+                  with lock:
+                      r=verify_one(row,website)
+                      time.sleep(0.1)
+                      return r
+              # One normal access attempt per location; no proxy/credential or robots bypass.
+              with ThreadPoolExecutor(max_workers=3) as pool:
+                  results=iter(pool.map(work,tasks))
+                  return [next(results) if x is None else x for x in entries]
+          def selftest():
+              assert not public_url('https://127.0.0.1/') and not public_url('https://facebook.com/test')
+              assert public_url('http://www.testpetstore.com')=='https://www.testpetstore.com/'
+              assert not robots_allowed('User-agent: *\nDisallow: /','/')
+              assert robots_allowed('User-agent: *\nDisallow: /\nAllow: /contact','/contact')
+              assert robots_allowed('User-agent: OtherBot\nDisallow: /','/')
+              row={'name':'Fixture Pets','city':'Fixture City','email':'','id':'fixture'}
+              page=parse_page('<h1>Fixture Pets - Fixture City</h1><p>Family-owned store with dog food and cat toys.</p><a href="mailto:info@fixturepets.org">Email</a>','https://fixturepets.org/')
+              assert evidence(row,[page])['status']=='qualified'
+              assert evidence(row,[parse_page('<h1>Fixture Pets - Fixture City</h1>','https://fixturepets.org/')])['status']=='excluded'
+          selftest()
+          
+          token = os.environ.get('FSQ_PLACES_TOKEN', '')
+          if not token:
+              print('BLOCKED: encrypted Foursquare token missing'); sys.exit(1)
+          stage = 'token expiration check'
+          try:
+              p=token.split('.')[1]
+              exp=json.loads(base64.urlsafe_b64decode(p+'='*(-len(p)%4)))['exp']
+              days=(exp-datetime.datetime.now(datetime.timezone.utc).timestamp())/86400
+              if days<=0:
+                  print('BLOCKED: Foursquare token expired'); sys.exit(1)
+              if days<=7:
+                  print('WARNING: Foursquare token expires within seven days; renewal needed')
+              stage='extension load'
+              c = duckdb.connect()
+              c.execute("SET threads=4")
+              c.execute("SET memory_limit='8GB'")
+              c.execute('INSTALL httpfs; LOAD httpfs; INSTALL iceberg; LOAD iceberg;')
+              stage = 'catalog authentication'
+              c.execute("CREATE SECRET iceberg_secret (TYPE ICEBERG, TOKEN '" + token.replace("'", "''") + "')")
+              c.execute("ATTACH 'places' AS places (TYPE iceberg, SECRET iceberg_secret, ENDPOINT 'https://catalog.h3-hub.foursquare.com/iceberg')")
+              stage = 'retail 30-mile radius query'
+              sql = """
+              WITH nearby AS (
+                SELECT fsq_place_id, name, locality, region, address, website, email, latitude, longitude,
+                3958.7613 * acos(least(1.0, greatest(-1.0,
+                  sin(radians(39.5296))*sin(radians(latitude))+
+                  cos(radians(39.5296))*cos(radians(latitude))*cos(radians(longitude+119.8138))
+                ))) AS miles
+                FROM places.datasets.places_os
+                WHERE country='US' AND latitude BETWEEN 39.09 AND 39.97
+                  AND longitude BETWEEN -120.41 AND -119.21 AND date_closed IS NULL
+                  AND regexp_matches(lower(CAST(fsq_category_labels AS VARCHAR)), '(^|[^a-z])pet (supplies|store|shop)([^a-z]|$)')
+              )
+              SELECT fsq_place_id AS id, name, locality AS city, region AS state, address, website, email, latitude, longitude
+              FROM nearby WHERE miles <= 30
+              ORDER BY (website IS NULL OR trim(website)=''), (email IS NULL OR trim(email)=''), miles, fsq_place_id
+              LIMIT 251
+              """
+              result=c.execute(sql)
+              fields=[x[0] for x in result.description]
+              rows=[dict(zip(fields,row)) for row in result.fetchall()]
+              if len(rows)>250:
+                  print('BLOCKED: directory count exceeds pilot capacity; no truncated report'); sys.exit(2)
+              for row in rows:
+                  for field in ('id','name','city','state','address','website','email'):
+                      row[field]=str(row[field] or '')
+              print(f'RENO_RETAIL_QUERY_COMPLETE directory_matches={len(rows)} with_website={sum(bool(r["website"]) for r in rows)} with_email={sum(bool(r["email"]) for r in rows)}')
+              if os.environ.get('GITHUB_REF')!='refs/heads/main':
+                  print('Validation branch only: directory contents not transmitted')
+                  sys.exit(0)
+              stage='public website qualification'
+              verification=verify_rows(rows)
+              print(f'RENO_WEBSITE_VERIFICATION_COMPLETE checked={sum(bool(x.get("websiteAttempted")) for x in verification)} qualified={sum(x["status"]=="qualified" for x in verification)}')
+              stage='encrypt directory data'
+              key=serialization.load_der_public_key(base64.b64decode('MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxmKfG3d6hofccvYmlyHgX9DLQlEaIhHVF5Ae6RBS1U2t3dsqxm8nYX6ic4DcUs+XQIC53q/j/lMhcy7fE12OzE4djBs5ki53GQN15ubg0xMnOvG0ke6gVvs8OILw08Q5IAS+rKB8kJfJXBzUHxVrl72JA1KnRTVCqozc/vvfeSvOR5qyz0IkFHdyxVKE3HG8Xd6ngd3M8IO5KnLNAXp94leNBC+lwHwt5qPWMLLzx2BLZRNuv0Y8orAsjTTFNLzpAHrmteM+vyMT5HBio4CRWGw8FVth/re95Inr8RJECkNXJC+y+dCE908wkAreFoSHd7eIBegwTtrDCs3wTCv3BQIDAQAB'))
+              aes_key=AESGCM.generate_key(bit_length=256)
+              nonce=os.urandom(12)
+              data=json.dumps({'scope':'Reno, NV','source':'Foursquare OS Places','queryPolicy':'pet_category_boundary_v1','websiteVerifierPolicy':POLICY,'verification':verification,'total':len(rows),'rows':rows,'run':os.environ['GITHUB_RUN_ID'],'fetched':int(datetime.datetime.now(datetime.timezone.utc).timestamp()*1000)},ensure_ascii=False).encode()
+              wrap=key.encrypt(aes_key,padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+              b64=lambda b:base64.b64encode(b).decode()
+              envelope=json.dumps({'version':1,'wrappedKey':b64(wrap),'iv':b64(nonce),'ciphertext':b64(AESGCM(aes_key).encrypt(nonce,data,None))},separators=(',',':')).encode()
+              if len(envelope)>300000:
+                  print('BLOCKED: encrypted result exceeds delivery cap'); sys.exit(1)
+              stage='publish encrypted directory file'
+              branch='scout-foursquare-encrypted-data'
+              url='https://api.github.com/repos/Tap2home/Tap2Home_Operations/contents/scout-directory/reno-verification.enc.json'
+              headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Accept':'application/vnd.github+json','Content-Type':'application/json','User-Agent':'Tap2Home-Scout'}
+              payload={'message':'Refresh encrypted Scout directory snapshot','branch':branch,'content':b64(envelope)}
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url+'?ref='+branch,headers=headers),timeout=20) as response:
+                      payload['sha']=json.load(response)['sha']
+              except urllib.error.HTTPError as exc:
+                  if exc.code!=404: raise
+              req=urllib.request.Request(url,data=json.dumps(payload).encode(),headers=headers,method='PUT')
+              with urllib.request.urlopen(req,timeout=30) as response:
+                  if response.status not in (200,201): raise RuntimeError('unexpected response')
+              print(f'RENO_VERIFICATION_ENCRYPTED_DELIVERY_COMPLETE directory_matches={len(rows)}')
+              print('Source: Foursquare OS Places / Apache-2.0, public directory records plus website-verification evidence; founder review required.')
+          except Exception as exc:
+              status=str(exc.code) if isinstance(exc,urllib.error.HTTPError) else type(exc).__name__
+              print(f'BLOCKED stage={stage} category={status}')
+              sys.exit(1)
+          PY
